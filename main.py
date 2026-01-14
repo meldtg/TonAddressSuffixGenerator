@@ -6,12 +6,9 @@ TON Address Suffix Generator
 """
 
 import sys
-import os
-import base64
-import hashlib
-import secrets
 from typing import Optional, Tuple
 from multiprocessing import Pool, Manager, cpu_count
+import time
 
 try:
     from tonsdk.crypto import mnemonic_new, mnemonic_to_wallet_key, private_key_to_public_key
@@ -51,116 +48,54 @@ class TONWalletGenerator:
         return mnemonic_words, private_key, public_key
     
     def mnemonic_to_address(self, mnemonic_words: list) -> str:
-        try:
-            wallet_data = Wallets.from_mnemonics(mnemonic_words, version='v3r2', workchain=0)
-            wallet = wallet_data[3]
-            address = wallet.address.to_string(is_user_friendly=True, is_bounceable=False)
-            return address
-        except Exception as e:
-            try:
-                from tonsdk.crypto import mnemonic_to_wallet_key
-                _, private_key, public_key = mnemonic_to_wallet_key(mnemonic_words)
-                return self._generate_address_from_public_key(public_key)
-            except:
-                public_key = hashlib.sha256(str(mnemonic_words).encode()).digest()
-                return self._generate_simple_address(public_key)
-    
-    def _generate_address_from_public_key(self, public_key: bytes) -> str:
-        try:
-            from tonsdk.contract.wallet._wallet_contract_v3 import WalletV3ContractR2
-            wallet = WalletV3ContractR2(public_key=public_key, private_key=None, wc=0)
-            address = wallet.address.to_string(is_user_friendly=True, is_bounceable=False)
-            return address
-        except:
-            return self._generate_simple_address(public_key)
-    
-    def _generate_simple_address(self, public_key: bytes) -> str:
-        hash_part = hashlib.sha256(public_key).digest()
-        workchain = 0
-        address_data = bytes([workchain]) + hash_part
-        crc = self._calculate_crc16(address_data)
-        address_with_crc = address_data + crc
-        address_b64 = base64.urlsafe_b64encode(address_with_crc).decode('ascii').rstrip('=')
-        return address_b64
-    
-    def _calculate_crc16(self, data: bytes) -> bytes:
-        crc = 0xFFFF
-        polynomial = 0x1021
-        
-        for byte in data:
-            crc ^= (byte << 8)
-            for _ in range(8):
-                if crc & 0x8000:
-                    crc = (crc << 1) ^ polynomial
-                else:
-                    crc <<= 1
-                crc &= 0xFFFF
-        
-        return bytes([(crc >> 8) & 0xFF, crc & 0xFF])
+        wallet_data = Wallets.from_mnemonics(mnemonic_words, version='v3r2', workchain=0)
+        return wallet_data[3].address.to_string(is_user_friendly=True, is_bounceable=False)
     
     def generate_wallet_with_suffix(self, suffix: str, case_sensitive: bool = False) -> Optional[Tuple[str, list, str, str]]:
-        if not case_sensitive:
-            suffix = suffix.lower()
+        suffix_lower = suffix.lower() if not case_sensitive else suffix
+        suffix_len = len(suffix)
         
         while True:
             self.attempts += 1
+            mnemonic_words, private_key, public_key = self.generate_mnemonic_and_keys()
+            address = self.mnemonic_to_address(mnemonic_words)
             
-            try:
-                mnemonic_words, private_key, public_key = self.generate_mnemonic_and_keys()
-                address = self.mnemonic_to_address(mnemonic_words)
-                address_to_check = address if case_sensitive else address.lower()
-
-                if address_to_check.endswith(suffix):
-                    return (
-                        address,
-                        mnemonic_words,
-                        private_key.hex(),
-                        public_key.hex()
-                    )
-                
-                print(f"{self.attempts}: {address}")
-            except Exception as e:
-                if self.attempts % 1000 == 0:
-                    print(f"\rОшибка генерации, пробуем снова... Попыток: {self.attempts:,}", end='', flush=True)
-                continue
+            if case_sensitive:
+                if address[-suffix_len:] == suffix:
+                    return address, mnemonic_words, private_key.hex(), public_key.hex()
+            else:
+                if address[-suffix_len:].lower() == suffix_lower:
+                    return address, mnemonic_words, private_key.hex(), public_key.hex()
+            
+            print(f"{self.attempts}: {address}")
 
 
 def generate_single_wallet(suffix: str, case_sensitive: bool, process_id: int, shared_result: dict, shared_attempts: list):
     generator = TONWalletGenerator()
-    local_attempts = 0
+    suffix_lower = suffix.lower() if not case_sensitive else suffix
+    suffix_len = len(suffix)
+    check_interval = 100
     
-    if not case_sensitive:
-        suffix = suffix.lower()
-    
-    try:
-        while True:
+    attempt_count = 0
+    while True:
+        attempt_count += 1
+        if attempt_count % check_interval == 0:
             if shared_result.get('found', False):
                 break
-                
-            local_attempts += 1
-            shared_attempts[0] = shared_attempts[0] + 1
-            
-            try:
-                mnemonic_words, private_key, public_key = generator.generate_mnemonic_and_keys()
-                address = generator.mnemonic_to_address(mnemonic_words)
-                address_to_check = address if case_sensitive else address.lower()
-                if address_to_check.endswith(suffix):
-                    shared_result['found'] = True
-                    shared_result['address'] = address
-                    shared_result['mnemonic_words'] = mnemonic_words
-                    shared_result['private_key_hex'] = private_key.hex()
-                    shared_result['public_key_hex'] = public_key.hex()
-                    shared_result['process_id'] = process_id
-                    break
-                
-                total_attempts = shared_attempts[0]
-                print(f"{total_attempts}: {address}")
-                    
-            except Exception:
-                continue
-                
-    except Exception as e:
-        pass
+        
+        shared_attempts[0] = shared_attempts[0] + 1
+        mnemonic_words, private_key, public_key = generator.generate_mnemonic_and_keys()
+        address = generator.mnemonic_to_address(mnemonic_words)
+        
+        address_suffix = address[-suffix_len:]
+        if (case_sensitive and address_suffix == suffix) or (not case_sensitive and address_suffix.lower() == suffix_lower):
+            shared_result['found'] = True
+            shared_result['address'] = address
+            shared_result['mnemonic_words'] = mnemonic_words
+            shared_result['private_key_hex'] = private_key.hex()
+            shared_result['public_key_hex'] = public_key.hex()
+            shared_result['process_id'] = process_id
+            break
 
 
 def generate_wallet_parallel(suffix: str, case_sensitive: bool, num_processes: int = None) -> Optional[Tuple[str, list, str, str]]:
@@ -168,6 +103,7 @@ def generate_wallet_parallel(suffix: str, case_sensitive: bool, num_processes: i
         num_processes = cpu_count()
     
     print(f"🚀 Запуск генерации на {num_processes} процесс(ах)...")
+    start_time = time.time()
     
     manager = Manager()
     shared_result = manager.dict()
@@ -181,12 +117,20 @@ def generate_wallet_parallel(suffix: str, case_sensitive: bool, num_processes: i
         
         while not shared_result.get('found', False):
             time.sleep(0.1)
+            total_attempts = shared_attempts[0]
+            elapsed = time.time() - start_time
+            if total_attempts > 0 and elapsed > 0:
+                speed = total_attempts / elapsed
+                print(f"\rПопыток: {total_attempts:,} | Скорость: {speed:.0f} попыток/сек | Время: {elapsed:.1f}с", end='', flush=True)
         
         pool.terminate()
         pool.join()
     
+    elapsed = time.time() - start_time
+    total_attempts = shared_attempts[0]
+    
     if shared_result.get('found', False):
-        print(f"\n✅ Кошелек найден!")
+        print(f"\n\n✅ Кошелек найден!")
         return (
             shared_result['address'],
             shared_result['mnemonic_words'],
